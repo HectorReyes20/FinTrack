@@ -1,0 +1,148 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="light"] {
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f1f4f9;
+  --bg-subtle: #eef2f6;
+  --text-primary: #0b0f19;
+  --text-secondary: #334155;
+  --text-muted: #475569;
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --brand-primary: #0f172a;
+  --brand-primary-fg: #ffffff;
+  --brand-accent: #0f766e;
+  --brand-accent-subtle: rgba(15, 118, 110, 0.1);
+  --income-fg: #047857;
+  --income-bg: rgba(16, 185, 129, 0.1);
+  --income-border: rgba(16, 185, 129, 0.25);
+  --expense-fg: #be123c;
+  --expense-bg: rgba(244, 63, 94, 0.1);
+  --expense-border: rgba(244, 63, 94, 0.25);
+  --danger-bg: #be123c;
+  --danger-fg: #ffffff;
+  --focus-ring: rgba(15, 118, 110, 0.35);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+  --shadow-popover: 0 10px 30px -5px rgba(15, 23, 42, 0.12), 0 4px 10px -2px rgba(15, 23, 42, 0.05);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  color-scheme: light;
+}
+
+.dark,
+[data-theme="dark"] {
+  --bg-canvas: #080b11;
+  --bg-surface: #0f141f;
+  --bg-elevated: #161d2b;
+  --bg-subtle: #1c2436;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --border-subtle: #1e293b;
+  --border-strong: #334155;
+  --brand-primary: #14b8a6;
+  --brand-primary-fg: #042f2e;
+  --brand-accent: #2dd4bf;
+  --brand-accent-subtle: rgba(45, 212, 191, 0.12);
+  --income-fg: #34d399;
+  --income-bg: rgba(16, 185, 129, 0.14);
+  --income-border: rgba(52, 211, 153, 0.28);
+  --expense-fg: #fb7185;
+  --expense-bg: rgba(244, 63, 94, 0.14);
+  --expense-border: rgba(251, 113, 133, 0.28);
+  --danger-bg: #be123c;
+  --danger-fg: #ffffff;
+  --focus-ring: rgba(45, 212, 191, 0.35);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 20px rgba(0, 0, 0, 0.22);
+  --shadow-popover: 0 14px 36px -4px rgba(0, 0, 0, 0.55), 0 4px 12px -2px rgba(0, 0, 0, 0.4);
+  color-scheme: dark;
+}
+
+* {
+  border-color: var(--border-subtle);
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background-color: var(--brand-accent-subtle);
+  color: var(--brand-accent);
+}
+
+/* Tabular figures for all monetary & analytical values */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile button press per Emil Kowalski design engineering */
+.btn-tactile {
+  transition:
+    transform 150ms var(--ease-out),
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out);
+}
+
+.btn-tactile:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Surface helpers */
+.surface-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+
+.surface-elevated {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.surface-popover {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+/* Accessible focus ring */
+:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
