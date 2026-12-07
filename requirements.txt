@@ -17,11 +17,10 @@ python-jose[cryptography]>=3.3.0,<4.0.0
 pwdlib[argon2]>=0.2.1,<1.0.0
 python-multipart>=0.0.12,<1.0.0
 
-# Transactional Email (Resend HTTP API)
-resend>=2.4.0,<3.0.0
+# Async HTTP Client (Brevo REST API & Testing)
+httpx>=0.28.0,<1.0.0
 
 # Testing
 pytest>=8.3.0,<9.0.0
-httpx2>=2.0.0,<3.0.0
 
 

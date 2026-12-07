@@ -19,10 +19,10 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 60
 
-    # Correo electrónico (Resend HTTP API) y Frontend
+    # Correo electrónico (Brevo REST API v3) y Frontend
     FRONTEND_URL: str = "http://localhost:3000"
-    RESEND_API_KEY: str | None = None
-    RESEND_FROM_EMAIL: str = ""
+    BREVO_API_KEY: str | None = None
+    EMAIL_FROM: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

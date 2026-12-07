@@ -1,10 +1,13 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import logging
 import re
 import threading
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -20,6 +23,11 @@ from app.models.password_reset_token import PasswordResetToken
 from app.models.user import User
 from app.schemas.user import ResetPasswordRequest
 from app.services.auth_service import reset_user_password
+from app.services.email_service import (
+    BREVO_API_URL,
+    PASSWORD_RESET_SUBJECT,
+    send_password_reset_email,
+)
 
 NEUTRAL_FORGOT_MESSAGE = "Si el correo está registrado, recibirás un enlace."
 
@@ -46,22 +54,40 @@ def _extract_token_from_stdout(stdout: str) -> str:
     return match.group(1)
 
 
+def _make_async_client_mock(post_side_effect=None, post_return_value=None):
+    mock_post = AsyncMock(
+        side_effect=post_side_effect,
+        return_value=post_return_value,
+    )
+    mock_client_instance = MagicMock()
+    mock_client_instance.post = mock_post
+
+    mock_client_cm = MagicMock()
+    mock_client_cm.__aenter__ = AsyncMock(return_value=mock_client_instance)
+    mock_client_cm.__aexit__ = AsyncMock(return_value=None)
+    return mock_client_cm, mock_post
+
+
 def test_1_forgot_password_registered_user_simulation_mode(
     client: TestClient,
     db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Correo registrado sin RESEND_API_KEY guarda hash (60 min), simula en consola y responde neutral."""
-    monkeypatch.setattr(settings, "RESEND_API_KEY", "")
+    """Sin BREVO_API_KEY en desarrollo guarda hash (60 min), simula en consola y no llama APIs externas."""
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
     monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:3000")
 
     user_id = _register_user(client)
 
-    res = client.post(
-        "/api/v1/auth/forgot-password",
-        json={"email": "RECUPERAR@fintrack.com"},
-    )
+    with patch("app.services.email_service.httpx.AsyncClient") as mock_http_cls:
+        res = client.post(
+            "/api/v1/auth/forgot-password",
+            json={"email": "RECUPERAR@fintrack.com"},
+        )
+        mock_http_cls.assert_not_called()
+
     assert res.status_code == 200
     body = res.json()
     assert body == {"message": NEUTRAL_FORGOT_MESSAGE}
@@ -69,9 +95,11 @@ def test_1_forgot_password_registered_user_simulation_mode(
 
     captured = capsys.readouterr()
     raw_token = _extract_token_from_stdout(captured.out)
-    assert f"[SIMULACIÓN] Enlace: http://localhost:3000/reset-password?token={raw_token}" in captured.out
+    assert (
+        f"[SIMULACIÓN] Enlace: http://localhost:3000/reset-password?token={raw_token}"
+        in captured.out
+    )
 
-    # Verifica que en BD solo existe el hash SHA-256 y no el token en texto plano
     token_row = db_session.scalar(
         select(PasswordResetToken).where(PasswordResetToken.user_id == user_id)
     )
@@ -80,7 +108,6 @@ def test_1_forgot_password_registered_user_simulation_mode(
     assert token_row.token_hash != raw_token
     assert token_row.used_at is None
 
-    # Expiración cercana a 60 minutos
     expires_at = token_row.expires_at
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
@@ -88,14 +115,42 @@ def test_1_forgot_password_registered_user_simulation_mode(
     assert timedelta(minutes=58) < delta <= timedelta(minutes=61)
 
 
-def test_2_forgot_password_replaces_previous_pending_token(
+def test_2_forgot_password_does_not_print_link_outside_development(
     client: TestClient,
-    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Fuera de desarrollo y sin BREVO_API_KEY no imprime el enlace ni realiza llamadas externas."""
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "DEBUG", False)
+    monkeypatch.setattr(settings, "FRONTEND_URL", "https://fintrack.example.com")
+
+    _register_user(client, email="prod.sin.key@fintrack.com")
+
+    with caplog.at_level(logging.WARNING, logger="app.services.email_service"):
+        with patch("app.services.email_service.httpx.AsyncClient") as mock_http_cls:
+            res = client.post(
+                "/api/v1/auth/forgot-password",
+                json={"email": "prod.sin.key@fintrack.com"},
+            )
+            mock_http_cls.assert_not_called()
+
+    assert res.status_code == 200
+    assert res.json() == {"message": NEUTRAL_FORGOT_MESSAGE}
+    assert "[SIMULACIÓN]" not in capsys.readouterr().out
+    assert "reset-password?token=" not in caplog.text
+
+
+def test_3_forgot_password_replaces_previous_pending_token(
+    client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Una nueva solicitud invalida inmediatamente el token anterior pendiente del mismo usuario."""
-    monkeypatch.setattr(settings, "RESEND_API_KEY", "")
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
     monkeypatch.setattr(settings, "FRONTEND_URL", "http://localhost:3000")
 
     _register_user(client, email="doble@fintrack.com")
@@ -115,14 +170,12 @@ def test_2_forgot_password_replaces_previous_pending_token(
     second_token = _extract_token_from_stdout(capsys.readouterr().out)
     assert first_token != second_token
 
-    # El primer token ya no debe ser válido
     old_attempt = client.post(
         "/api/v1/auth/reset-password",
         json={"token": first_token, "new_password": "NuevaPassword123!"},
     )
     assert old_attempt.status_code == 400
 
-    # El segundo token sí debe funcionar
     new_attempt = client.post(
         "/api/v1/auth/reset-password",
         json={"token": second_token, "new_password": "NuevaPassword123!"},
@@ -130,14 +183,15 @@ def test_2_forgot_password_replaces_previous_pending_token(
     assert new_attempt.status_code == 200
 
 
-def test_3_forgot_password_unregistered_email_neutral_response(
+def test_4_forgot_password_unregistered_email_neutral_response(
     client: TestClient,
     db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Correo no registrado devuelve la misma respuesta neutral y no crea tokens ni envía correos."""
-    monkeypatch.setattr(settings, "RESEND_API_KEY", "")
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
 
     res = client.post(
         "/api/v1/auth/forgot-password",
@@ -151,19 +205,30 @@ def test_3_forgot_password_unregistered_email_neutral_response(
     assert len(tokens) == 0
 
 
-def test_4_forgot_password_uses_resend_http_api_with_frontend_url(
+def test_5_brevo_http_201_success_verifies_sender_recipient_subject_and_html(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Con RESEND_API_KEY configurado envía correo vía Resend HTTP API usando FRONTEND_URL."""
-    monkeypatch.setattr(settings, "RESEND_API_KEY", "re_test_mock_key")
-    monkeypatch.setattr(settings, "RESEND_FROM_EMAIL", "FinTrack <no-reply@example.com>")
+    """Con BREVO_API_KEY envía POST asíncrono a Brevo v3 (HTTP 201) con payload y headers correctos."""
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "xkeysib-mock-valid-key")
+    monkeypatch.setattr(settings, "EMAIL_FROM", "verificado@ejemplo.com")
     monkeypatch.setattr(settings, "FRONTEND_URL", "https://fintrack.example.com/")
 
     _register_user(client, email="produccion@fintrack.com")
 
-    with patch("app.services.email_service.resend.Emails.send") as mock_send:
-        mock_send.return_value = {"id": "email_mock_123"}
+    mock_response = httpx.Response(
+        status_code=201,
+        request=httpx.Request("POST", BREVO_API_URL),
+        json={"messageId": "<mock-brevo-id@example.com>"},
+    )
+    mock_client_cm, mock_post = _make_async_client_mock(
+        post_return_value=mock_response
+    )
+
+    with patch(
+        "app.services.email_service.httpx.AsyncClient",
+        return_value=mock_client_cm,
+    ) as mock_client_cls:
         res = client.post(
             "/api/v1/auth/forgot-password",
             json={"email": "produccion@fintrack.com"},
@@ -171,49 +236,177 @@ def test_4_forgot_password_uses_resend_http_api_with_frontend_url(
 
     assert res.status_code == 200
     assert res.json() == {"message": NEUTRAL_FORGOT_MESSAGE}
-    mock_send.assert_called_once()
+    mock_client_cls.assert_called_once()
+    mock_post.assert_awaited_once()
 
-    sent_payload = mock_send.call_args.args[0]
-    assert sent_payload["from"] == "FinTrack <no-reply@example.com>"
-    assert sent_payload["to"] == ["produccion@fintrack.com"]
-    assert "https://fintrack.example.com/reset-password?token=" in sent_payload["html"]
-    assert "https://fintrack.example.com/reset-password?token=" in sent_payload["text"]
+    call_args, call_kwargs = mock_post.call_args
+    assert call_args[0] == BREVO_API_URL
+    assert call_kwargs["headers"] == {
+        "api-key": "xkeysib-mock-valid-key",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    sent_payload = call_kwargs["json"]
+    assert sent_payload["sender"] == {"email": "verificado@ejemplo.com"}
+    assert sent_payload["to"] == [{"email": "produccion@fintrack.com"}]
+    assert sent_payload["subject"] == PASSWORD_RESET_SUBJECT
+    assert "htmlContent" in sent_payload
+    assert (
+        "https://fintrack.example.com/reset-password?token="
+        in sent_payload["htmlContent"]
+    )
+    assert "Restablecer contraseña" in sent_payload["htmlContent"]
 
 
-def test_5_forgot_password_resend_error_does_not_leak_internal_details(
+@pytest.mark.parametrize("status_code", [400, 401, 500])
+def test_6_brevo_http_errors_handled_without_exposing_credentials_or_links(
+    status_code: int,
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Un error de Resend no filtra detalles internos ni credenciales al cliente."""
-    monkeypatch.setattr(settings, "RESEND_API_KEY", "re_secret_internal_key_999")
-    monkeypatch.setattr(settings, "RESEND_FROM_EMAIL", "FinTrack <no-reply@example.com>")
+    """Errores HTTP 400/401/500 de Brevo retornan False, respuesta neutral y logs sin secretos."""
+    secret_key = f"xkeysib-super-secret-{status_code}"
+    monkeypatch.setattr(settings, "BREVO_API_KEY", secret_key)
+    monkeypatch.setattr(settings, "EMAIL_FROM", "verificado@ejemplo.com")
     monkeypatch.setattr(settings, "FRONTEND_URL", "https://fintrack.example.com")
 
-    _register_user(client, email="error.resend@fintrack.com")
+    email = f"error.{status_code}@fintrack.com"
+    _register_user(client, email=email)
 
-    with patch(
-        "app.services.email_service.resend.Emails.send",
-        side_effect=RuntimeError("Resend upstream 500: invalid secret re_secret_internal_key_999"),
-    ):
-        res = client.post(
-            "/api/v1/auth/forgot-password",
-            json={"email": "error.resend@fintrack.com"},
-        )
+    mock_response = httpx.Response(
+        status_code=status_code,
+        request=httpx.Request("POST", BREVO_API_URL),
+        text=f"Upstream error {status_code} for {secret_key}",
+    )
+    mock_client_cm, _ = _make_async_client_mock(post_return_value=mock_response)
 
+    with caplog.at_level(logging.ERROR, logger="app.services.email_service"):
+        with patch(
+            "app.services.email_service.httpx.AsyncClient",
+            return_value=mock_client_cm,
+        ):
+            direct_result = asyncio.run(
+                send_password_reset_email(
+                    to_email=email,
+                    reset_link="https://fintrack.example.com/reset-password?token=secret_tok_abc",
+                )
+            )
+            res = client.post(
+                "/api/v1/auth/forgot-password",
+                json={"email": email},
+            )
+
+    assert direct_result is False
     assert res.status_code == 200
     assert res.json() == {"message": NEUTRAL_FORGOT_MESSAGE}
-    assert "re_secret_internal_key_999" not in res.text
-    assert "upstream" not in res.text
+    assert secret_key not in res.text
+    assert secret_key not in caplog.text
+    assert "secret_tok_abc" not in caplog.text
+    assert "reset-password?token=" not in caplog.text
+    assert str(status_code) in caplog.text
 
 
-def test_6_reset_password_valid_token_updates_hash_and_allows_login(
+def test_7_brevo_timeout_handled_cleanly_without_credential_leak(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Timeout hacia Brevo se controla sin romper el flujo ni filtrar credenciales."""
+    secret_key = "xkeysib-timeout-secret-777"
+    monkeypatch.setattr(settings, "BREVO_API_KEY", secret_key)
+    monkeypatch.setattr(settings, "EMAIL_FROM", "verificado@ejemplo.com")
+    monkeypatch.setattr(settings, "FRONTEND_URL", "https://fintrack.example.com")
+
+    _register_user(client, email="timeout@fintrack.com")
+
+    mock_client_cm, _ = _make_async_client_mock(
+        post_side_effect=httpx.ReadTimeout(
+            f"Read timeout with api-key {secret_key}"
+        )
+    )
+
+    with caplog.at_level(logging.ERROR, logger="app.services.email_service"):
+        with patch(
+            "app.services.email_service.httpx.AsyncClient",
+            return_value=mock_client_cm,
+        ):
+            direct_result = asyncio.run(
+                send_password_reset_email(
+                    to_email="timeout@fintrack.com",
+                    reset_link="https://fintrack.example.com/reset-password?token=timeout_tok_xyz",
+                )
+            )
+            res = client.post(
+                "/api/v1/auth/forgot-password",
+                json={"email": "timeout@fintrack.com"},
+            )
+
+    assert direct_result is False
+    assert res.status_code == 200
+    assert res.json() == {"message": NEUTRAL_FORGOT_MESSAGE}
+    assert secret_key not in res.text
+    assert secret_key not in caplog.text
+    assert "timeout_tok_xyz" not in caplog.text
+    assert "reset-password?token=" not in caplog.text
+    assert "Tiempo de espera agotado" in caplog.text
+
+
+def test_8_brevo_connection_error_handled_cleanly_without_credential_leak(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Error de conexión hacia Brevo se controla limpiamente sin exponer secretos en logs."""
+    secret_key = "xkeysib-connect-secret-888"
+    monkeypatch.setattr(settings, "BREVO_API_KEY", secret_key)
+    monkeypatch.setattr(settings, "EMAIL_FROM", "verificado@ejemplo.com")
+    monkeypatch.setattr(settings, "FRONTEND_URL", "https://fintrack.example.com")
+
+    _register_user(client, email="conn.error@fintrack.com")
+
+    mock_client_cm, _ = _make_async_client_mock(
+        post_side_effect=httpx.ConnectError(
+            f"DNS failure while sending with {secret_key}"
+        )
+    )
+
+    with caplog.at_level(logging.ERROR, logger="app.services.email_service"):
+        with patch(
+            "app.services.email_service.httpx.AsyncClient",
+            return_value=mock_client_cm,
+        ):
+            direct_result = asyncio.run(
+                send_password_reset_email(
+                    to_email="conn.error@fintrack.com",
+                    reset_link="https://fintrack.example.com/reset-password?token=conn_tok_xyz",
+                )
+            )
+            res = client.post(
+                "/api/v1/auth/forgot-password",
+                json={"email": "conn.error@fintrack.com"},
+            )
+
+    assert direct_result is False
+    assert res.status_code == 200
+    assert res.json() == {"message": NEUTRAL_FORGOT_MESSAGE}
+    assert secret_key not in res.text
+    assert secret_key not in caplog.text
+    assert "conn_tok_xyz" not in caplog.text
+    assert "reset-password?token=" not in caplog.text
+    assert "Error de conexión" in caplog.text
+
+
+def test_9_reset_password_valid_token_updates_hash_and_allows_login(
     client: TestClient,
     db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Token válido actualiza la contraseña con Argon2id, marca token usado y permite nuevo login."""
-    monkeypatch.setattr(settings, "RESEND_API_KEY", "")
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
     _register_user(client, email="valido@fintrack.com", password="OldPassword123!")
 
     client.post(
@@ -237,7 +430,6 @@ def test_6_reset_password_valid_token_updates_hash_and_allows_login(
     assert verify_password("NewSecurePassword456!", user_in_db.hashed_password) is True
     assert verify_password("OldPassword123!", user_in_db.hashed_password) is False
 
-    # La contraseña anterior falla y la nueva funciona en /login
     old_login = client.post(
         "/api/v1/auth/login",
         json={"email": "valido@fintrack.com", "password": "OldPassword123!"},
@@ -250,7 +442,6 @@ def test_6_reset_password_valid_token_updates_hash_and_allows_login(
     )
     assert new_login.status_code == 200
 
-    # Reutilizar el token ya consumido debe fallar
     reuse_res = client.post(
         "/api/v1/auth/reset-password",
         json={"token": raw_token, "new_password": "OtroPassword789!"},
@@ -258,7 +449,7 @@ def test_6_reset_password_valid_token_updates_hash_and_allows_login(
     assert reuse_res.status_code == 400
 
 
-def test_7_reset_password_rejects_nonexistent_and_expired_tokens(
+def test_10_reset_password_rejects_nonexistent_and_expired_tokens(
     client: TestClient,
     db_session: Session,
 ) -> None:
@@ -269,7 +460,6 @@ def test_7_reset_password_rejects_nonexistent_and_expired_tokens(
         password="OriginalPassword123!",
     )
 
-    # Token inexistente
     missing_res = client.post(
         "/api/v1/auth/reset-password",
         json={
@@ -279,7 +469,6 @@ def test_7_reset_password_rejects_nonexistent_and_expired_tokens(
     )
     assert missing_res.status_code == 400
 
-    # Token expirado (61 minutos atrás)
     raw_expired, expired_hash = generate_password_reset_token()
     db_session.add(
         PasswordResetToken(
@@ -296,13 +485,12 @@ def test_7_reset_password_rejects_nonexistent_and_expired_tokens(
     )
     assert expired_res.status_code == 400
 
-    # Verificar que la contraseña original sigue intacta
     user_in_db = db_session.scalar(select(User).where(User.id == user_id))
     assert user_in_db is not None
     assert verify_password("OriginalPassword123!", user_in_db.hashed_password) is True
 
 
-def test_8_reset_password_invalid_passwords_return_422(client: TestClient) -> None:
+def test_11_reset_password_invalid_passwords_return_422(client: TestClient) -> None:
     """Contraseñas inválidas (<8 chars o campos extra) devuelven error de validación 422."""
     short_res = client.post(
         "/api/v1/auth/reset-password",
@@ -324,7 +512,7 @@ def test_8_reset_password_invalid_passwords_return_422(client: TestClient) -> No
     assert extra_field_res.status_code == 422
 
 
-def test_9_reset_password_concurrent_requests_prevent_token_reuse(
+def test_12_reset_password_concurrent_requests_prevent_token_reuse(
     tmp_path,
 ) -> None:
     """Dos solicitudes simultáneas con el mismo token: exactamente una triunfa y la otra falla."""
@@ -385,12 +573,13 @@ def test_9_reset_password_concurrent_requests_prevent_token_reuse(
     assert outcomes.count("error:400") == 1
 
 
-def test_10_forgot_password_rate_limit(
+def test_13_forgot_password_rate_limit(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Previene abuso limitando múltiples solicitudes seguidas desde la misma IP."""
-    monkeypatch.setattr(settings, "RESEND_API_KEY", "")
+    monkeypatch.setattr(settings, "BREVO_API_KEY", "")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
 
     for i in range(5):
         res = client.post(

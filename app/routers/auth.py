@@ -160,7 +160,7 @@ def update_password(
     status_code=status.HTTP_200_OK,
     summary="Solicitar enlace de recuperación de contraseña",
 )
-def forgot_password(
+async def forgot_password(
     payload: ForgotPasswordRequest,
     request: Request,
     db: Session = Depends(get_db),
@@ -176,7 +176,7 @@ def forgot_password(
         window_seconds=900,
     )
 
-    request_password_reset(db=db, email=normalized_email)
+    await request_password_reset(db=db, email=normalized_email)
     return MessageResponse(
         message="Si el correo está registrado, recibirás un enlace."
     )

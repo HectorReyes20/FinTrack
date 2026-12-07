@@ -1,11 +1,15 @@
 import html
 import logging
 
-import resend
+import httpx
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+BREVO_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+PASSWORD_RESET_SUBJECT = "Restablece tu contraseña — FinTrack"
 
 
 def _build_password_reset_html(reset_link: str) -> str:
@@ -40,39 +44,110 @@ def _build_password_reset_html(reset_link: str) -> str:
 </html>"""
 
 
-def send_password_reset_email(to_email: str, reset_link: str) -> bool:
-    """Envía el enlace de recuperación vía API HTTP de Resend o lo simula en consola local."""
-    api_key = (settings.RESEND_API_KEY or "").strip()
+def _is_development_environment() -> bool:
+    return (settings.ENVIRONMENT or "").strip().lower() == "development" or bool(
+        settings.DEBUG
+    )
+
+
+async def send_email(
+    recipient: str,
+    subject: str,
+    html_content: str,
+) -> bool:
+    """Envía un correo HTML de forma asíncrona mediante la API REST v3 de Brevo."""
+    api_key = (settings.BREVO_API_KEY or "").strip()
+    from_email = (settings.EMAIL_FROM or "").strip()
 
     if not api_key:
-        print(f"[SIMULACIÓN] Enlace: {reset_link}")
-        return True
+        logger.warning(
+            "BREVO_API_KEY no está configurada; se omitió el envío externo de correo."
+        )
+        return False
 
-    from_email = (settings.RESEND_FROM_EMAIL or "").strip()
     if not from_email:
         logger.error(
-            "RESEND_API_KEY está configurado pero RESEND_FROM_EMAIL está vacío."
+            "BREVO_API_KEY está configurada pero EMAIL_FROM está vacío."
         )
         return False
 
-    try:
-        resend.api_key = api_key
-        resend.Emails.send(
+    headers = {
+        "api-key": api_key,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+    payload = {
+        "sender": {
+            "email": from_email,
+        },
+        "to": [
             {
-                "from": from_email,
-                "to": [to_email],
-                "subject": "Restablece tu contraseña — FinTrack",
-                "html": _build_password_reset_html(reset_link),
-                "text": (
-                    "Recibimos una solicitud para restablecer tu contraseña en FinTrack.\n\n"
-                    f"Abre el siguiente enlace (válido por 60 minutos): {reset_link}\n\n"
-                    "Si no solicitaste este cambio, ignora este correo."
-                ),
+                "email": recipient,
             }
-        )
-        return True
-    except Exception:
-        logger.exception(
-            "Fallo al enviar el correo de recuperación de contraseña mediante Resend."
+        ],
+        "subject": subject,
+        "htmlContent": html_content,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=BREVO_TIMEOUT) as client:
+            response = await client.post(
+                BREVO_API_URL,
+                json=payload,
+                headers=headers,
+            )
+            response.raise_for_status()
+
+        if response.status_code == 201:
+            return True
+
+        logger.warning(
+            "Brevo respondió con un código HTTP inesperado: %s.",
+            response.status_code,
         )
         return False
+    except httpx.HTTPStatusError as exc:
+        logger.error(
+            "Brevo rechazó el envío de correo con código HTTP %s.",
+            exc.response.status_code,
+        )
+        return False
+    except httpx.TimeoutException:
+        logger.error(
+            "Tiempo de espera agotado al conectar con la API de Brevo."
+        )
+        return False
+    except httpx.RequestError as exc:
+        logger.error(
+            "Error de conexión al comunicarse con la API de Brevo (%s).",
+            exc.__class__.__name__,
+        )
+        return False
+    except Exception as exc:
+        logger.error(
+            "Error inesperado al procesar el envío de correo (%s).",
+            exc.__class__.__name__,
+        )
+        return False
+
+
+async def send_password_reset_email(to_email: str, reset_link: str) -> bool:
+    """Envía el enlace de recuperación mediante Brevo o lo simula en consola en desarrollo."""
+    api_key = (settings.BREVO_API_KEY or "").strip()
+
+    if not api_key:
+        if _is_development_environment():
+            print(f"[SIMULACIÓN] Enlace: {reset_link}")
+            return True
+        logger.warning(
+            "BREVO_API_KEY no está configurada fuera de desarrollo; no se envió el correo."
+        )
+        return False
+
+    html_content = _build_password_reset_html(reset_link)
+    return await send_email(
+        recipient=to_email,
+        subject=PASSWORD_RESET_SUBJECT,
+        html_content=html_content,
+    )

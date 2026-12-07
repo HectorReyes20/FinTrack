@@ -98,7 +98,7 @@ def change_user_password(
     db.refresh(user)
 
 
-def request_password_reset(db: Session, email: str) -> None:
+async def request_password_reset(db: Session, email: str) -> None:
     """Genera un token seguro de recuperación (60 min) y envía o simula el correo."""
     normalized_email = email.lower().strip()
     user = db.scalar(select(User).where(User.email == normalized_email))
@@ -132,7 +132,7 @@ def request_password_reset(db: Session, email: str) -> None:
 
     frontend_base = settings.FRONTEND_URL.rstrip("/")
     reset_link = f"{frontend_base}/reset-password?token={raw_token}"
-    send_password_reset_email(to_email=user.email, reset_link=reset_link)
+    await send_password_reset_email(to_email=user.email, reset_link=reset_link)
 
 
 def reset_user_password(db: Session, payload: ResetPasswordRequest) -> None:
