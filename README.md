@@ -42,19 +42,17 @@
 
 ## Capturas de Pantalla
 
-> *Espacio reservado para insertar las capturas reales de la aplicación.*
-
 ### 1. Dashboard Principal (Dark Mode)
 ![Dashboard Principal — Dark Mode](./docs/screenshots/dashboard-dark.png)
-*(Reemplazar con captura de `/dashboard` en modo oscuro mostrando KPIs, flujo de caja y dona de categorías)*
+
 
 ### 2. Gestión y Filtrado de Transacciones
 ![Vista de Transacciones](./docs/screenshots/transactions-view.png)
-*(Reemplazar con captura de `/dashboard/transactions` mostrando filtros, tabla y modal de registro)*
+
 
 ### 3. Reportes y Modo Claro (Light Mode)
 ![Vista de Reportes — Light Mode](./docs/screenshots/reports-light.png)
-*(Reemplazar con captura de `/dashboard/reports` o `/dashboard` en modo claro)*
+
 
 ---
 
